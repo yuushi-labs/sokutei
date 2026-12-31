@@ -43,6 +43,7 @@ fun HomeScreen(
 ) {
     val records by history.records.collectAsState()
     val saveError by history.saveError.collectAsState()
+    val loadError by history.loadError.collectAsState()
     val context = LocalContext.current
     var confirmClear by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<CountRecord?>(null) }
@@ -157,6 +158,25 @@ fun HomeScreen(
                 description = "ボタンを押して数えるだけのシンプルなカウンター。カメラは使いません。",
                 onClick = onOpenTally,
             )
+        }
+        if (loadError != null) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            loadError.orEmpty(),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        TextButton(onClick = { history.reloadFromDisk() }) { Text("再読み込み") }
+                    }
+                }
+            }
         }
         if (saveError != null) {
             item {

@@ -9,6 +9,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
 import java.util.concurrent.Executors
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.SupervisorJob
@@ -42,8 +43,17 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
 
     // 読み込みは生成時に同期で行う。小さいファイル（履歴数百件でも数十KB）であり、
     // 非同期にすると「読み込み完了前の追加」が保存で上書きされる競合が起きるため
-    private val _records = MutableStateFlow<List<CountRecord>>(load())
+    private val initialLoad = load()
+    private val _records = MutableStateFlow<List<CountRecord>>(initialLoad.records)
     val records: StateFlow<List<CountRecord>> = _records
+
+    // 読み込みに失敗したときのメッセージ。null なら読み込めているか、ファイルがない
+    private val _loadError = MutableStateFlow(initialLoad.error)
+    val loadError: StateFlow<String?> = _loadError
+
+    // 読み込めていない既存の history.json を空の履歴で上書きしないよう、
+    // 再読み込みで回復するまでは保存を止める
+    private var loadFailed = initialLoad.error != null
 
     // 保存に失敗したときのメッセージ。最後に試みた保存が成功していれば null
     private val _saveError = MutableStateFlow<String?>(null)
@@ -88,6 +98,21 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         persist()
     }
 
+    /**
+     * 読み込みに失敗した履歴をディスクから読み直す。成功したら内容を差し替えて、
+     * 止めていた保存を再開する。
+     */
+    fun reloadFromDisk() {
+        val outcome = load()
+        if (outcome.error != null) {
+            _loadError.value = outcome.error
+            return
+        }
+        loadFailed = false
+        _loadError.value = null
+        _records.value = outcome.records
+    }
+
     override fun onCleared() {
         // 受理済みの変更はクリア後も書き終えてからスレッドを閉じる
         val pending = lastPersist
@@ -99,6 +124,10 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun persist(): Deferred<Boolean> {
+        if (loadFailed) {
+            // 読み込めていない履歴ファイルは上書きしない（再読み込みで回復するまで保存しない）
+            return CompletableDeferred(false)
+        }
         val snapshot = _records.value
         val job = persistScope.async {
             val saved = runCatching { writeAtomically(snapshot) }.isSuccess
@@ -150,27 +179,35 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         return array.toString()
     }
 
-    private fun load(): List<CountRecord> = runCatching {
-        if (!file.isFile) return emptyList()
-        val array = JSONArray(file.readText())
-        val loaded = mutableListOf<CountRecord>()
-        for (i in 0 until array.length()) {
-            val obj = array.getJSONObject(i)
-            loaded.add(
-                CountRecord(
-                    id = obj.getString("id"),
-                    kind = obj.getString("kind"),
-                    valueText = obj.getString("valueText"),
-                    note = obj.optString("note"),
-                    timeMillis = obj.getLong("timeMillis"),
-                ),
-            )
+    private data class LoadOutcome(val records: List<CountRecord>, val error: String?)
+
+    private fun load(): LoadOutcome {
+        if (!file.isFile) return LoadOutcome(emptyList(), null)
+        return try {
+            val array = JSONArray(file.readText())
+            val loaded = mutableListOf<CountRecord>()
+            for (i in 0 until array.length()) {
+                val obj = array.getJSONObject(i)
+                loaded.add(
+                    CountRecord(
+                        id = obj.getString("id"),
+                        kind = obj.getString("kind"),
+                        valueText = obj.getString("valueText"),
+                        note = obj.optString("note"),
+                        timeMillis = obj.getLong("timeMillis"),
+                    ),
+                )
+            }
+            LoadOutcome(loaded, null)
+        } catch (e: Exception) {
+            // 読み込めない（壊れているかもしれない）ファイルを、空の履歴で上書きしない
+            LoadOutcome(emptyList(), LOAD_ERROR_MESSAGE)
         }
-        loaded
-    }.getOrDefault(emptyList())
+    }
 
     private companion object {
         const val HISTORY_FILE_NAME = "history.json"
         const val SAVE_ERROR_MESSAGE = "履歴を保存できませんでした。空き容量を確認して、再試行してください。"
+        const val LOAD_ERROR_MESSAGE = "履歴を読み込めませんでした。元のファイルを上書きしないよう、保存を止めています。"
     }
 }
