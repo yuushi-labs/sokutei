@@ -9,6 +9,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -57,8 +58,16 @@ class HistoryViewModel(private val file: File) : ViewModel() {
     val loadError: StateFlow<String?> = _loadError
 
     // 読み込めていない既存の history.json を空の履歴で上書きしないよう、
-    // 再読み込みで回復するまでは保存を止める
+    // 再読み込みで回復するまでは保存を止める。persistLock の中で読み書きする
     private var loadFailed = initialLoad.error != null
+
+    // 履歴の変更と保存の予約を、再読み込みの切り替えと競合しないよう直列化する
+    private val persistLock = Any()
+
+    // 再読み込みの実行中かどうか。画面の状態ではなく ViewModel 側で持ち、重ねて開始しない
+    private val reloadInProgress = AtomicBoolean(false)
+    private val _reloading = MutableStateFlow(false)
+    val reloading: StateFlow<Boolean> = _reloading
 
     // 保存に失敗したときのメッセージ。最後に試みた保存が成功していれば null
     private val _saveError = MutableStateFlow<String?>(null)
@@ -72,13 +81,17 @@ class HistoryViewModel(private val file: File) : ViewModel() {
             note = note,
             timeMillis = System.currentTimeMillis(),
         )
-        _records.value = listOf(record) + _records.value
-        persist()
+        synchronized(persistLock) {
+            _records.value = listOf(record) + _records.value
+            persist()
+        }
     }
 
     fun remove(id: String) {
-        _records.value = _records.value.filterNot { it.id == id }
-        persist()
+        synchronized(persistLock) {
+            _records.value = _records.value.filterNot { it.id == id }
+            persist()
+        }
     }
 
     /**
@@ -87,24 +100,35 @@ class HistoryViewModel(private val file: File) : ViewModel() {
      * 閉じずに内容を残したまま再試行できる。キャンセルすれば訂正は確定しない。
      */
     suspend fun update(id: String, valueText: String, note: String): Boolean {
-        val previous = _records.value.firstOrNull { it.id == id } ?: return false
-        _records.value = _records.value.map {
-            if (it.id == id) it.copy(valueText = valueText, note = note) else it
-        }
-        val saved = persist().await()
-        if (!saved) {
-            // 保存できなかった訂正を一覧に残したままにすると、キャンセル後も次の保存で
-            // 確定してしまうため、元の値に戻す（訂正内容はダイアログ側が保持する）
+        val previous: CountRecord
+        val pending: Deferred<Boolean>
+        synchronized(persistLock) {
+            previous = _records.value.firstOrNull { it.id == id } ?: return false
             _records.value = _records.value.map {
-                if (it.id == id) it.copy(valueText = previous.valueText, note = previous.note) else it
+                if (it.id == id) it.copy(valueText = valueText, note = note) else it
             }
+            pending = persist()
         }
-        return saved
+        // 保存の待ち合わせ中に呼び出し元（画面）がキャンセルされても、書き込みの結果を待って
+        // 判定し、失敗したら必ず一覧を元に戻す（未確定の訂正が後の保存で確定しないように）
+        return withContext(NonCancellable) {
+            val saved = pending.await()
+            if (!saved) {
+                synchronized(persistLock) {
+                    _records.value = _records.value.map {
+                        if (it.id == id) it.copy(valueText = previous.valueText, note = previous.note) else it
+                    }
+                }
+            }
+            saved
+        }
     }
 
     fun clear() {
-        _records.value = emptyList()
-        persist()
+        synchronized(persistLock) {
+            _records.value = emptyList()
+            persist()
+        }
     }
 
     /** 失敗した保存を、いま表示している履歴の内容でやり直す。 */
@@ -119,28 +143,64 @@ class HistoryViewModel(private val file: File) : ViewModel() {
      * 新しい順の先頭に引き継いで（同じ id は重複させずに）マージする。マージした内容を
      * 保存できたら一覧を差し替えて保存を再開し、true を返す。保存できなかったときは
      * 元のファイルを守るため保存を止めたままにして、再読み込みをやり直せるようにする。
+     *
+     * 実行中にもう一度呼ばれても重ねて開始しない（古い読み込み結果で一覧を巻き戻さない）。
+     * 保存待ちの間に画面から追加・削除された履歴は、同じ書き込み処理の中で最新の一覧を
+     * 書き直し、ViewModel がクリアされても保存が終わってから閉じる。
      */
-    suspend fun reloadFromDisk(): Boolean = withContext(NonCancellable) {
-        val outcome = load()
-        if (outcome.error != null) {
-            _loadError.value = outcome.error
-            return@withContext false
+    suspend fun reloadFromDisk(): Boolean {
+        if (!reloadInProgress.compareAndSet(false, true)) return false
+        _reloading.value = true
+        try {
+            return withContext(NonCancellable) {
+                val outcome = load()
+                if (outcome.error != null) {
+                    _loadError.value = outcome.error
+                    return@withContext false
+                }
+                val job = persistScope.async { finishReload(outcome) }
+                lastPersist = job
+                job.await()
+            }
+        } finally {
+            _reloading.value = false
+            reloadInProgress.set(false)
         }
+    }
+
+    /**
+     * 再読み込みの本体。persistScope（単一スレッド）の上で最後まで行うので、
+     * onCleared が [lastPersist] の完了を待てば、待機中に追加・削除された分の書き直しも
+     * 画面の再開を待たずに終わる。
+     */
+    private fun finishReload(outcome: LoadOutcome): Boolean {
         val merged = mergeRecords(_records.value, outcome.records)
-        if (!persistSnapshot(merged).await()) {
+        if (!tryWrite(merged)) {
             // 読み込みは回復したが、引き継ぐ履歴を保存できなかった。元のファイルを
             // 上書きしないよう再読み込みで回復するまでは保存を止めたままにする
             _saveError.value = null
             _loadError.value = RELOAD_SAVE_ERROR_MESSAGE
-            return@withContext false
+            return false
         }
-        loadFailed = false
+        // ここから保存を再開する。一覧への反映と保存の再開を同じロックの中で切り替えるので、
+        // 読み込んだ履歴が入る前に画面からの変更が保存されたり、その変更が取りこぼされたりしない
+        val latest: List<CountRecord>
+        synchronized(persistLock) {
+            val current = mergeRecords(_records.value, outcome.records)
+            latest = current
+            _records.value = current
+            loadFailed = false
+        }
+        if (latest != merged && !tryWrite(latest)) {
+            // 読み込みは回復して一覧にも反映できたが、待機中の変更を保存できなかった。
+            // 保存エラーの表示と再試行（retrySave）に任せる
+            _saveError.value = SAVE_ERROR_MESSAGE
+            _loadError.value = null
+            return false
+        }
+        _saveError.value = null
         _loadError.value = null
-        // 保存を待つ間に追加・削除された履歴も反映する（保存した内容と違えば書き直す）
-        val latest = mergeRecords(_records.value, outcome.records)
-        _records.value = latest
-        if (latest != merged) persist()
-        true
+        return true
     }
 
     override fun onCleared() {
@@ -153,23 +213,26 @@ class HistoryViewModel(private val file: File) : ViewModel() {
         ioDispatcher.close()
     }
 
-    private fun persist(): Deferred<Boolean> {
+    private fun persist(): Deferred<Boolean> = synchronized(persistLock) {
         if (loadFailed) {
             // 読み込めていない履歴ファイルは上書きしない（再読み込みで回復するまで保存しない）
-            return CompletableDeferred(false)
+            return@synchronized CompletableDeferred(false)
         }
-        return persistSnapshot(_records.value)
+        persistSnapshot(_records.value)
     }
 
     private fun persistSnapshot(snapshot: List<CountRecord>): Deferred<Boolean> {
         val job = persistScope.async {
-            val saved = runCatching { writeAtomically(snapshot) }.isSuccess
+            val saved = tryWrite(snapshot)
             _saveError.value = if (saved) null else SAVE_ERROR_MESSAGE
             saved
         }
         lastPersist = job
         return job
     }
+
+    private fun tryWrite(records: List<CountRecord>): Boolean =
+        runCatching { writeAtomically(records) }.isSuccess
 
     /**
      * 履歴ファイルを原子的に置き換える。同じディレクトリ（同じファイルシステム）の

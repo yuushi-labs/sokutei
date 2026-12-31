@@ -44,11 +44,11 @@ fun HomeScreen(
     val records by history.records.collectAsState()
     val saveError by history.saveError.collectAsState()
     val loadError by history.loadError.collectAsState()
+    val reloading by history.reloading.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var confirmClear by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<CountRecord?>(null) }
-    var reloading by remember { mutableStateOf(false) }
 
     ConfirmDialog(
         show = confirmClear,
@@ -179,14 +179,8 @@ fun HomeScreen(
                         TextButton(
                             enabled = !reloading,
                             onClick = {
-                                reloading = true
-                                scope.launch {
-                                    try {
-                                        history.reloadFromDisk()
-                                    } finally {
-                                        reloading = false
-                                    }
-                                }
+                                // 再読み込み中の重複実行は ViewModel 側で防ぐ
+                                scope.launch { history.reloadFromDisk() }
                             },
                         ) { Text(if (reloading) "再読み込み中…" else "再読み込み") }
                     }
