@@ -54,4 +54,7 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
 
     testImplementation(libs.junit4)
+    // ローカルのユニットテスト（JVM）では android.jar の org.json が使えないため、
+    // テストからのみ本物の org.json を使う
+    testImplementation(libs.json)
 }
