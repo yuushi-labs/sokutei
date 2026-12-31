@@ -1,12 +1,16 @@
 package io.github.yuushilabs.sokutei.data
 
 import java.io.File
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeFalse
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -23,6 +27,20 @@ class HistoryViewModelTest {
 
     private fun writeRecords(file: File, vararg records: String) {
         file.writeText(records.joinToString(prefix = "[", postfix = "]"))
+    }
+
+    /** 書き込みに時間がかかるよう、履歴を大量に書いたファイルを作る。 */
+    private fun writeManyRecords(file: File, count: Int) {
+        file.writeText(
+            (0 until count).joinToString(prefix = "[", postfix = "]") { i -> recordJson("disk-$i", "${i}件", i.toLong()) },
+        )
+    }
+
+    /** Activity の破棄で呼ばれる onCleared を、テストから protected の代わりに呼ぶ。 */
+    private fun callOnCleared(vm: HistoryViewModel) {
+        val method = HistoryViewModel::class.java.getDeclaredMethod("onCleared")
+        method.isAccessible = true
+        method.invoke(vm)
     }
 
     @Test
@@ -87,8 +105,8 @@ class HistoryViewModelTest {
         writeRecords(file, recordJson("disk-1", "10件", 100L))
         dir.setWritable(false)
         try {
-            // root などで書き込みを止められない環境ではこの確認はできない
-            if (dir.canWrite()) return@runBlocking
+            // root などで書き込みを止められない環境では、検証できないテストとしてスキップする
+            assumeFalse("書き込みを禁止できない環境ではスキップ", dir.canWrite())
 
             assertFalse(vm.reloadFromDisk())
             // 未保存の追加は画面に残り、読み込みエラーも消えない
@@ -106,5 +124,69 @@ class HistoryViewModelTest {
         assertTrue(vm.reloadFromDisk())
         assertEquals(listOf("6件", "5件", "10件"), vm.records.value.map { it.valueText })
         assertNull(vm.loadError.value)
+    }
+
+    @Test
+    fun `再読み込みの保存待ち中にキャンセルされても、保存失敗なら一覧の値を元に戻す`() = runBlocking {
+        val dir = tmp.newFolder("readonly-update")
+        val file = File(dir, "history.json")
+        writeRecords(file, recordJson("r-1", "10件", 100L))
+        val vm = HistoryViewModel(file)
+        dir.setWritable(false)
+        try {
+            assumeFalse("書き込みを禁止できない環境ではスキップ", dir.canWrite())
+
+            val job = launch(start = CoroutineStart.UNDISPATCHED) {
+                vm.update("r-1", "99件", "直したメモ")
+            }
+            // 保存の待ち合わせ中に画面が破棄された（呼び出し元がキャンセルされた）場合
+            job.cancel()
+            job.join()
+
+            // 保存できていない訂正は確定させず、一覧の値も元に戻す
+            assertEquals(listOf("10件"), vm.records.value.map { it.valueText })
+            assertEquals(listOf(""), vm.records.value.map { it.note })
+            assertNotNull(vm.saveError.value)
+        } finally {
+            dir.setWritable(true)
+        }
+    }
+
+    @Test
+    fun `再読み込みの保存待ち中に行った追加は、ViewModel がクリアされても保存される`() = runBlocking {
+        val file = historyFile()
+        file.writeText("{壊れた履歴")
+        val vm = HistoryViewModel(file)
+        vm.add("手動", "5件", "")
+        // 再読み込みの書き込みが進んでいる間に、画面から追加が起きるようある程度の件数を入れる
+        writeManyRecords(file, 20000)
+
+        val reload = async(start = CoroutineStart.UNDISPATCHED) { vm.reloadFromDisk() }
+        assertFalse("再読み込みが保存待ちの間に追加する", reload.isCompleted)
+        vm.add("手動", "6件", "待機中に足した分")
+        // 画面（Activity）が終了して ViewModel がクリアされる
+        callOnCleared(vm)
+
+        assertTrue(reload.await())
+        val expected = listOf("6件", "5件") + (0 until 20000).map { "${it}件" }
+        assertEquals(expected, HistoryViewModel(file).records.value.map { it.valueText })
+    }
+
+    @Test
+    fun `再読み込みの実行中に重ねて呼ばれても二重に開始しない`() = runBlocking {
+        val file = historyFile()
+        file.writeText("{壊れた履歴")
+        val vm = HistoryViewModel(file)
+        vm.add("手動", "5件", "")
+        writeManyRecords(file, 20000)
+
+        val first = async(start = CoroutineStart.UNDISPATCHED) { vm.reloadFromDisk() }
+        assertTrue(vm.reloading.value)
+        // 実行中にもう一度呼ばれても開始されず、すぐ false を返す
+        assertFalse(vm.reloadFromDisk())
+        assertTrue(first.await())
+        assertFalse(vm.reloading.value)
+        // 完了すれば、次は普通に再読み込みできる
+        assertTrue(vm.reloadFromDisk())
     }
 }
