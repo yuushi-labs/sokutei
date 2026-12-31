@@ -65,7 +65,7 @@ private fun LiveCountContent(history: HistoryViewModel) {
     var minAreaPercent by remember { mutableStateOf(0.05f) }
     var snapshot by remember { mutableStateOf(LiveSnapshot()) }
 
-    val smoother = remember { CountSmoother() }
+    val smoother = remember { CountSmoother<LiveSnapshot>(windowSize = 7) { it.displayCount } }
     val resetRequested = remember { AtomicBoolean(false) }
     val invertState = rememberUpdatedState(invert)
     val minAreaState = rememberUpdatedState(minAreaPercent)
@@ -83,16 +83,21 @@ private fun LiveCountContent(history: HistoryViewModel) {
                     ),
                 )
                 if (resetRequested.getAndSet(false)) smoother.reset()
-                snapshot = LiveSnapshot(
-                    displayCount = smoother.add(result.blobs.size),
-                    centroids = result.blobs.map {
-                        (it.centroidX / rotated.width).toFloat() to
-                            (it.centroidY / rotated.height).toFloat()
-                    },
-                    frameWidth = rotated.width,
-                    frameHeight = rotated.height,
-                    hasFrame = true,
-                    oversizedExcluded = result.oversizedExcluded,
+                // 個数は直近フレームの中央値で平滑化し、表示は中央値に選ばれたフレームの
+                // 解析結果（個数・マーカー・警告）を丸ごと使う。個数だけ中央値にして
+                // マーカーを現在のフレームにすると、個数とマーカーが食い違うため
+                snapshot = smoother.add(
+                    LiveSnapshot(
+                        displayCount = result.blobs.size,
+                        centroids = result.blobs.map {
+                            (it.centroidX / rotated.width).toFloat() to
+                                (it.centroidY / rotated.height).toFloat()
+                        },
+                        frameWidth = rotated.width,
+                        frameHeight = rotated.height,
+                        hasFrame = true,
+                        oversizedExcluded = result.oversizedExcluded,
+                    ),
                 )
             }
             FrameOverlay(
