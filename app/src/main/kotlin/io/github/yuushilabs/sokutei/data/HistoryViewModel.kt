@@ -2,14 +2,22 @@ package io.github.yuushilabs.sokutei.data
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.UUID
 import java.util.concurrent.Executors
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -25,13 +33,21 @@ data class CountRecord(
 class HistoryViewModel(application: Application) : AndroidViewModel(application) {
     private val file = File(application.filesDir, HISTORY_FILE_NAME)
 
-    // 保存は1スレッドに直列化し、連続した変更でも書く順序が入れ替わらないようにする
+    // 保存は1スレッドに直列化し、連続した変更でも書く順序が入れ替わらないようにする。
+    // viewModelScope は onCleared でキャンセルされ、未開始の保存が実行されずに失われるため、
+    // 保存は ViewModel のライフサイクルから独立した scope で行い、onCleared で完了を待つ
     private val ioDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+    private val persistScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private var lastPersist: Deferred<Boolean>? = null
 
     // 読み込みは生成時に同期で行う。小さいファイル（履歴数百件でも数十KB）であり、
     // 非同期にすると「読み込み完了前の追加」が保存で上書きされる競合が起きるため
     private val _records = MutableStateFlow<List<CountRecord>>(load())
     val records: StateFlow<List<CountRecord>> = _records
+
+    // 保存に失敗したときのメッセージ。最後に試みた保存が成功していれば null
+    private val _saveError = MutableStateFlow<String?>(null)
+    val saveError: StateFlow<String?> = _saveError
 
     fun add(kind: String, valueText: String, note: String) {
         val record = CountRecord(
@@ -50,11 +66,16 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         persist()
     }
 
-    fun update(id: String, valueText: String, note: String) {
+    /**
+     * 履歴1件を訂正する。保存が終わるまで待ち、保存できたら true を返す。
+     * 保存に失敗したら false を返すので、画面側は訂正ダイアログを閉じずに内容を残し、
+     * そのまま再試行できるようにする。
+     */
+    suspend fun update(id: String, valueText: String, note: String): Boolean {
         _records.value = _records.value.map {
             if (it.id == id) it.copy(valueText = valueText, note = note) else it
         }
-        persist()
+        return persist().await()
     }
 
     fun clear() {
@@ -62,28 +83,71 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         persist()
     }
 
+    /** 失敗した保存を、いま表示している履歴の内容でやり直す。 */
+    fun retrySave() {
+        persist()
+    }
+
     override fun onCleared() {
+        // 受理済みの変更はクリア後も書き終えてからスレッドを閉じる
+        val pending = lastPersist
+        if (pending != null && !pending.isCompleted) {
+            runBlocking { pending.join() }
+        }
+        persistScope.cancel()
         ioDispatcher.close()
     }
 
-    private fun persist() {
+    private fun persist(): Deferred<Boolean> {
         val snapshot = _records.value
-        viewModelScope.launch(ioDispatcher) {
-            runCatching {
-                val array = JSONArray()
-                for (record in snapshot) {
-                    array.put(
-                        JSONObject()
-                            .put("id", record.id)
-                            .put("kind", record.kind)
-                            .put("valueText", record.valueText)
-                            .put("note", record.note)
-                            .put("timeMillis", record.timeMillis),
-                    )
-                }
-                file.writeText(array.toString())
-            }
+        val job = persistScope.async {
+            val saved = runCatching { writeAtomically(snapshot) }.isSuccess
+            _saveError.value = if (saved) null else SAVE_ERROR_MESSAGE
+            saved
         }
+        lastPersist = job
+        return job
+    }
+
+    /**
+     * 履歴ファイルを原子的に置き換える。同じディレクトリ（同じファイルシステム）の
+     * 一時ファイルに書き切ってから rename で置換する。書き込みや置換に失敗しても、
+     * 既存の正常な history.json は壊れずに残る（一時ファイルだけを消す）。
+     */
+    private fun writeAtomically(records: List<CountRecord>) {
+        val json = encode(records)
+        val dir = file.parentFile ?: throw IOException("履歴ファイルの親ディレクトリがありません")
+        val tmp = File.createTempFile(HISTORY_FILE_NAME, ".tmp", dir)
+        try {
+            FileOutputStream(tmp).use { out ->
+                out.write(json.toByteArray(Charsets.UTF_8))
+                out.flush()
+                out.fd.sync()
+            }
+            Files.move(
+                tmp.toPath(),
+                file.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
+    }
+
+    private fun encode(records: List<CountRecord>): String {
+        val array = JSONArray()
+        for (record in records) {
+            array.put(
+                JSONObject()
+                    .put("id", record.id)
+                    .put("kind", record.kind)
+                    .put("valueText", record.valueText)
+                    .put("note", record.note)
+                    .put("timeMillis", record.timeMillis),
+            )
+        }
+        return array.toString()
     }
 
     private fun load(): List<CountRecord> = runCatching {
@@ -107,5 +171,6 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
 
     private companion object {
         const val HISTORY_FILE_NAME = "history.json"
+        const val SAVE_ERROR_MESSAGE = "履歴を保存できませんでした。空き容量を確認して、再試行してください。"
     }
 }

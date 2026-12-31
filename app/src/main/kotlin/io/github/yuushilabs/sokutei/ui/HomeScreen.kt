@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -21,6 +22,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -29,6 +31,7 @@ import io.github.yuushilabs.sokutei.data.CountRecord
 import io.github.yuushilabs.sokutei.data.HistoryViewModel
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.launch
 
 @Composable
 fun HomeScreen(
@@ -39,6 +42,7 @@ fun HomeScreen(
     onOpenTally: () -> Unit,
 ) {
     val records by history.records.collectAsState()
+    val saveError by history.saveError.collectAsState()
     val context = LocalContext.current
     var confirmClear by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<CountRecord?>(null) }
@@ -58,8 +62,11 @@ fun HomeScreen(
     editing?.let { record ->
         var valueText by remember(record.id) { mutableStateOf(record.valueText) }
         var note by remember(record.id) { mutableStateOf(record.note) }
+        var saving by remember(record.id) { mutableStateOf(false) }
+        var saveFailed by remember(record.id) { mutableStateOf(false) }
+        val scope = rememberCoroutineScope()
         AlertDialog(
-            onDismissRequest = { editing = null },
+            onDismissRequest = { if (!saving) editing = null },
             title = { Text("履歴を訂正") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -75,16 +82,37 @@ fun HomeScreen(
                         label = { Text("メモ") },
                         singleLine = true,
                     )
+                    if (saveFailed) {
+                        Text(
+                            "保存できませんでした。もう一度「保存」を押して再試行してください。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    history.update(record.id, valueText.trim(), note.trim())
-                    editing = null
-                }) { Text("保存") }
+                TextButton(
+                    enabled = !saving,
+                    onClick = {
+                        saving = true
+                        saveFailed = false
+                        scope.launch {
+                            // 保存の結果を待ってから閉じる。失敗したらダイアログを閉じず、
+                            // 入力した訂正内容を残したまま再試行できるようにする
+                            val saved = history.update(record.id, valueText.trim(), note.trim())
+                            saving = false
+                            if (saved) {
+                                editing = null
+                            } else {
+                                saveFailed = true
+                            }
+                        }
+                    },
+                ) { Text(if (saving) "保存中…" else "保存") }
             },
             dismissButton = {
-                TextButton(onClick = { editing = null }) { Text("キャンセル") }
+                TextButton(onClick = { editing = null }, enabled = !saving) { Text("キャンセル") }
             },
         )
     }
@@ -129,6 +157,25 @@ fun HomeScreen(
                 description = "ボタンを押して数えるだけのシンプルなカウンター。カメラは使いません。",
                 onClick = onOpenTally,
             )
+        }
+        if (saveError != null) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            saveError.orEmpty(),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        TextButton(onClick = { history.retrySave() }) { Text("再試行") }
+                    }
+                }
+            }
         }
         if (records.isNotEmpty()) {
             item {
