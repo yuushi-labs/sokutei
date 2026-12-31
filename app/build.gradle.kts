@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.yuushilabs.sokutei"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
     }
 
     buildTypes {
@@ -54,4 +54,7 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
 
     testImplementation(libs.junit4)
+    // ローカルのユニットテスト（JVM）では android.jar の org.json が使えないため、
+    // テストからのみ本物の org.json を使う
+    testImplementation(libs.json)
 }
