@@ -45,8 +45,10 @@ fun HomeScreen(
     val saveError by history.saveError.collectAsState()
     val loadError by history.loadError.collectAsState()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var confirmClear by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<CountRecord?>(null) }
+    var reloading by remember { mutableStateOf(false) }
 
     ConfirmDialog(
         show = confirmClear,
@@ -65,7 +67,6 @@ fun HomeScreen(
         var note by remember(record.id) { mutableStateOf(record.note) }
         var saving by remember(record.id) { mutableStateOf(false) }
         var saveFailed by remember(record.id) { mutableStateOf(false) }
-        val scope = rememberCoroutineScope()
         AlertDialog(
             onDismissRequest = { if (!saving) editing = null },
             title = { Text("履歴を訂正") },
@@ -175,7 +176,19 @@ fun HomeScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onErrorContainer,
                         )
-                        TextButton(onClick = { history.reloadFromDisk() }) { Text("再読み込み") }
+                        TextButton(
+                            enabled = !reloading,
+                            onClick = {
+                                reloading = true
+                                scope.launch {
+                                    try {
+                                        history.reloadFromDisk()
+                                    } finally {
+                                        reloading = false
+                                    }
+                                }
+                            },
+                        ) { Text(if (reloading) "再読み込み中…" else "再読み込み") }
                     }
                 }
             }

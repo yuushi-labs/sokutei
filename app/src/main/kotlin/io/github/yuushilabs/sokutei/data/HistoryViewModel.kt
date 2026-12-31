@@ -1,7 +1,7 @@
 package io.github.yuushilabs.sokutei.data
 
-import android.app.Application
-import androidx.lifecycle.AndroidViewModel
+import android.content.Context
+import androidx.lifecycle.ViewModel
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -12,6 +12,7 @@ import java.util.concurrent.Executors
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
@@ -19,6 +20,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -31,8 +33,11 @@ data class CountRecord(
     val timeMillis: Long,
 )
 
-class HistoryViewModel(application: Application) : AndroidViewModel(application) {
-    private val file = File(application.filesDir, HISTORY_FILE_NAME)
+/**
+ * 履歴を1つの JSON ファイル（[file]）に保存し、一覧の状態を持つ。
+ * Android の Framework に依存しないので、ユニットテストからは一時ファイルを渡して直接使える。
+ */
+class HistoryViewModel(private val file: File) : ViewModel() {
 
     // 保存は1スレッドに直列化し、連続した変更でも書く順序が入れ替わらないようにする。
     // viewModelScope は onCleared でキャンセルされ、未開始の保存が実行されずに失われるため、
@@ -108,18 +113,34 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * 読み込みに失敗した履歴をディスクから読み直す。成功したら内容を差し替えて、
-     * 止めていた保存を再開する。
+     * 読み込みに失敗した履歴をディスクから読み直す。
+     *
+     * 読み込みに失敗している間に各画面から追加された未保存の履歴は、読み込んだ履歴の
+     * 新しい順の先頭に引き継いで（同じ id は重複させずに）マージする。マージした内容を
+     * 保存できたら一覧を差し替えて保存を再開し、true を返す。保存できなかったときは
+     * 元のファイルを守るため保存を止めたままにして、再読み込みをやり直せるようにする。
      */
-    fun reloadFromDisk() {
+    suspend fun reloadFromDisk(): Boolean = withContext(NonCancellable) {
         val outcome = load()
         if (outcome.error != null) {
             _loadError.value = outcome.error
-            return
+            return@withContext false
+        }
+        val merged = mergeRecords(_records.value, outcome.records)
+        if (!persistSnapshot(merged).await()) {
+            // 読み込みは回復したが、引き継ぐ履歴を保存できなかった。元のファイルを
+            // 上書きしないよう再読み込みで回復するまでは保存を止めたままにする
+            _saveError.value = null
+            _loadError.value = RELOAD_SAVE_ERROR_MESSAGE
+            return@withContext false
         }
         loadFailed = false
         _loadError.value = null
-        _records.value = outcome.records
+        // 保存を待つ間に追加・削除された履歴も反映する（保存した内容と違えば書き直す）
+        val latest = mergeRecords(_records.value, outcome.records)
+        _records.value = latest
+        if (latest != merged) persist()
+        true
     }
 
     override fun onCleared() {
@@ -137,7 +158,10 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
             // 読み込めていない履歴ファイルは上書きしない（再読み込みで回復するまで保存しない）
             return CompletableDeferred(false)
         }
-        val snapshot = _records.value
+        return persistSnapshot(_records.value)
+    }
+
+    private fun persistSnapshot(snapshot: List<CountRecord>): Deferred<Boolean> {
         val job = persistScope.async {
             val saved = runCatching { writeAtomically(snapshot) }.isSuccess
             _saveError.value = if (saved) null else SAVE_ERROR_MESSAGE
@@ -192,7 +216,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
 
     private fun load(): LoadOutcome {
         if (!file.isFile) return LoadOutcome(emptyList(), null)
-        return try {
+        return runCatching {
             val array = JSONArray(file.readText())
             val loaded = mutableListOf<CountRecord>()
             for (i in 0 until array.length()) {
@@ -207,16 +231,30 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
                     ),
                 )
             }
-            LoadOutcome(loaded, null)
-        } catch (e: Exception) {
+            loaded
+        }.fold(
+            onSuccess = { LoadOutcome(it, null) },
             // 読み込めない（壊れているかもしれない）ファイルを、空の履歴で上書きしない
-            LoadOutcome(emptyList(), LOAD_ERROR_MESSAGE)
-        }
+            onFailure = { LoadOutcome(emptyList(), LOAD_ERROR_MESSAGE) },
+        )
     }
 
-    private companion object {
+    companion object {
         const val HISTORY_FILE_NAME = "history.json"
-        const val SAVE_ERROR_MESSAGE = "履歴を保存できませんでした。空き容量を確認して、再試行してください。"
-        const val LOAD_ERROR_MESSAGE = "履歴を読み込めませんでした。元のファイルを上書きしないよう、保存を止めています。"
+        private const val SAVE_ERROR_MESSAGE = "履歴を保存できませんでした。空き容量を確認して、再試行してください。"
+        private const val LOAD_ERROR_MESSAGE = "履歴を読み込めませんでした。元のファイルを上書きしないよう、保存を止めています。"
+        private const val RELOAD_SAVE_ERROR_MESSAGE =
+            "履歴を読み込めましたが、保存できませんでした。空き容量を確認して、もう一度「再読み込み」を押してください。"
+
+        fun create(context: Context): HistoryViewModel =
+            HistoryViewModel(File(context.applicationContext.filesDir, HISTORY_FILE_NAME))
     }
+}
+
+/**
+ * 未保存の履歴（先頭が新しい）を先に並べ、読み込んだ履歴のうち同じ id でないものを後ろに続ける。
+ */
+internal fun mergeRecords(unsaved: List<CountRecord>, loaded: List<CountRecord>): List<CountRecord> {
+    val seen = unsaved.mapTo(HashSet()) { it.id }
+    return unsaved + loaded.filterNot { it.id in seen }
 }

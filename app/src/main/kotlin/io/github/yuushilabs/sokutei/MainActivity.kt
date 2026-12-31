@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -32,10 +33,10 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun SokuteiApp(
-    history: HistoryViewModel = viewModel(),
-    tally: TallyViewModel = viewModel(),
-) {
+fun SokuteiApp() {
+    val context = LocalContext.current.applicationContext
+    val history: HistoryViewModel = viewModel { HistoryViewModel.create(context) }
+    val tally: TallyViewModel = viewModel()
     val navController = rememberNavController()
     Scaffold { innerPadding ->
         NavHost(
