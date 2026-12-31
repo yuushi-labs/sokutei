@@ -158,12 +158,18 @@ private fun LiveCountContent(history: HistoryViewModel) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("ライブで数える", style = MaterialTheme.typography.headlineSmall)
             if (landscape) {
-                // 横向き: プレビューが画面を占有しないよう左右に並べる
+                // 横向き: プレビューと操作部で幅を分け合い、操作部の幅を必ず残す。
+                // プレビューは割り当てられた領域に収まる 4:3 を保つ
                 Row(
                     Modifier.weight(1f),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    previewBox(Modifier.fillMaxHeight().aspectRatio(4f / 3f))
+                    Box(
+                        Modifier.weight(1f).fillMaxHeight(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        previewBox(Modifier.aspectRatio(4f / 3f))
+                    }
                     controls(Modifier.weight(1f).fillMaxHeight())
                 }
             } else {
