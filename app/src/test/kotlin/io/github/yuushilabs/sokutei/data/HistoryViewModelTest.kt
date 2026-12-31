@@ -127,29 +127,28 @@ class HistoryViewModelTest {
     }
 
     @Test
-    fun `再読み込みの保存待ち中にキャンセルされても、保存失敗なら一覧の値を元に戻す`() = runBlocking {
-        val dir = tmp.newFolder("readonly-update")
-        val file = File(dir, "history.json")
-        writeRecords(file, recordJson("r-1", "10件", 100L))
+    fun `訂正の保存待ち中にキャンセルされても、保存失敗なら一覧の値を元に戻す`() = runBlocking {
+        val file = historyFile()
+        writeManyRecords(file, 20000)
         val vm = HistoryViewModel(file)
-        dir.setWritable(false)
-        try {
-            assumeFalse("書き込みを禁止できない環境ではスキップ", dir.canWrite())
+        // 書き込みに時間がかかったうえで置換が失敗するよう、保存先を空でないディレクトリに置き換える
+        assertTrue(file.delete())
+        val blocker = File(file, "child")
+        assertTrue(blocker.parentFile.mkdirs())
+        blocker.writeText("x")
 
-            val job = launch(start = CoroutineStart.UNDISPATCHED) {
-                vm.update("r-1", "99件", "直したメモ")
-            }
-            // 保存の待ち合わせ中に画面が破棄された（呼び出し元がキャンセルされた）場合
-            job.cancel()
-            job.join()
-
-            // 保存できていない訂正は確定させず、一覧の値も元に戻す
-            assertEquals(listOf("10件"), vm.records.value.map { it.valueText })
-            assertEquals(listOf(""), vm.records.value.map { it.note })
-            assertNotNull(vm.saveError.value)
-        } finally {
-            dir.setWritable(true)
+        val job = launch(start = CoroutineStart.UNDISPATCHED) {
+            vm.update("disk-0", "99件", "直したメモ")
         }
+        // 書き込みの途中（保存の待ち合わせ中）に画面が破棄された（呼び出し元がキャンセルされた）場合
+        job.cancel()
+        job.join()
+
+        // 保存できていない訂正は確定させず、一覧の値も元に戻す
+        val target = vm.records.value.first { it.id == "disk-0" }
+        assertEquals("0件", target.valueText)
+        assertEquals("", target.note)
+        assertNotNull(vm.saveError.value)
     }
 
     @Test

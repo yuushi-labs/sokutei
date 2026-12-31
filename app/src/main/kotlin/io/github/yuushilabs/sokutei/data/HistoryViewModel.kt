@@ -98,11 +98,14 @@ class HistoryViewModel(private val file: File) : ViewModel() {
      * 履歴1件を訂正する。保存が終わるまで待ち、保存できたら true を返す。
      * 保存に失敗したら一覧の値も元に戻して false を返すので、画面側は訂正ダイアログを
      * 閉じずに内容を残したまま再試行できる。キャンセルすれば訂正は確定しない。
+     * 読み込みに失敗して保存を止めている間は、一時的な訂正値が再読み込みの保存に
+     * 紛れ込まないよう、一覧を変更する前に false を返す。
      */
     suspend fun update(id: String, valueText: String, note: String): Boolean {
         val previous: CountRecord
         val pending: Deferred<Boolean>
         synchronized(persistLock) {
+            if (loadFailed) return false
             previous = _records.value.firstOrNull { it.id == id } ?: return false
             _records.value = _records.value.map {
                 if (it.id == id) it.copy(valueText = valueText, note = note) else it
