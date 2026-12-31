@@ -78,14 +78,23 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
 
     /**
      * 履歴1件を訂正する。保存が終わるまで待ち、保存できたら true を返す。
-     * 保存に失敗したら false を返すので、画面側は訂正ダイアログを閉じずに内容を残し、
-     * そのまま再試行できるようにする。
+     * 保存に失敗したら一覧の値も元に戻して false を返すので、画面側は訂正ダイアログを
+     * 閉じずに内容を残したまま再試行できる。キャンセルすれば訂正は確定しない。
      */
     suspend fun update(id: String, valueText: String, note: String): Boolean {
+        val previous = _records.value.firstOrNull { it.id == id } ?: return false
         _records.value = _records.value.map {
             if (it.id == id) it.copy(valueText = valueText, note = note) else it
         }
-        return persist().await()
+        val saved = persist().await()
+        if (!saved) {
+            // 保存できなかった訂正を一覧に残したままにすると、キャンセル後も次の保存で
+            // 確定してしまうため、元の値に戻す（訂正内容はダイアログ側が保持する）
+            _records.value = _records.value.map {
+                if (it.id == id) it.copy(valueText = previous.valueText, note = previous.note) else it
+            }
+        }
+        return saved
     }
 
     fun clear() {

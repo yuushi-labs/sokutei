@@ -76,12 +76,14 @@ fun HomeScreen(
                         onValueChange = { valueText = it },
                         label = { Text("結果") },
                         singleLine = true,
+                        enabled = !saving,
                     )
                     OutlinedTextField(
                         value = note,
                         onValueChange = { note = it },
                         label = { Text("メモ") },
                         singleLine = true,
+                        enabled = !saving,
                     )
                     if (saveFailed) {
                         Text(
